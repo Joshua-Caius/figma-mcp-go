@@ -118,6 +118,31 @@ func RegisterTools(s *server.MCPServer, node *Node) {
 		mcp.WithDescription("Get all local variable definitions: collections, modes, and values. Variables are Figma's design token system."),
 	), makeHandler(node, "get_variable_defs", nil, nil))
 
+	s.AddTool(mcp.NewTool("create_variables",
+		mcp.WithDescription(`Create or update local variables (design tokens). Upserts by name: an existing collection or variable with the same name is reused and its values updated, so reruns don't duplicate.
+- collections: [{name, modes?: ["Light", "Dark"], variables: [...], remove?: true}]. The first mode renames the default mode; others are added.
+- variable: {name ("color/surface/screen" — slashes make groups), type: COLOR|FLOAT|STRING|BOOLEAN, value (every mode) or values: {modeName: value}, description?, scopes?: ["CORNER_RADIUS", "GAP", "ALL_FILLS", ...], codeSyntax?: {WEB: "var(--x)"}, hiddenFromPublishing?, remove?: true}.
+- value: COLOR "#RRGGBB" / "#RRGGBBAA", FLOAT number, STRING, BOOLEAN, or {alias: "Collection/variable/name"} (or a variable id) to reference another variable. Aliases resolve after all variables are created, so order doesn't matter.
+One undo step.`),
+		mcp.WithArray("collections",
+			mcp.Required(),
+			mcp.Description(`e.g. [{"name":"Primitives","variables":[{"name":"orange/500","type":"COLOR","value":"#FF7A1A"}]},{"name":"Semantic","variables":[{"name":"accent","type":"COLOR","value":{"alias":"Primitives/orange/500"}}]}]`),
+			mcp.Items(map[string]interface{}{"type": "object"}),
+		),
+	), passParams(node, "create_variables"))
+
+	s.AddTool(mcp.NewTool("bind_variables",
+		mcp.WithDescription(`Bind variables to node properties so the design uses tokens. Each binding: {nodeId, field, variable}.
+- field: a node field — width, height, itemSpacing, counterAxisSpacing, paddingTop/Right/Bottom/Left, topLeftRadius..., strokeWeight, opacity, visible, characters, minWidth... — or shorthands cornerRadius (all 4 corners), padding, paddingX, paddingY; "fills[0]" / "strokes[0]" to bind a SOLID paint's color; "effects[0].color" (or radius, spread, offsetX, offsetY) for effects.
+- variable: "Collection/variable/name" or a variable id; null unbinds.
+One undo step.`),
+		mcp.WithArray("bindings",
+			mcp.Required(),
+			mcp.Description(`e.g. [{"nodeId":"10:5931","field":"cornerRadius","variable":"Layout/radius/board"},{"nodeId":"10:5931","field":"fills[0]","variable":"Semantic/surface/screen"}]`),
+			mcp.Items(map[string]interface{}{"type": "object"}),
+		),
+	), passParams(node, "bind_variables"))
+
 	s.AddTool(mcp.NewTool("get_local_components",
 		mcp.WithDescription("Get all components defined in the current Figma file."),
 	), makeHandler(node, "get_local_components", nil, nil))

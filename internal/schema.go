@@ -146,6 +146,52 @@ func ValidateRPC(tool string, nodeIDs []string, params map[string]interface{}) s
 			return "duration must be greater than zero"
 		}
 
+	case "create_variables":
+		cols, _ := params["collections"].([]interface{})
+		if len(cols) == 0 {
+			return "collections must be a non-empty array"
+		}
+		for i, c := range cols {
+			m, ok := c.(map[string]interface{})
+			if !ok {
+				return fmt.Sprintf("collections[%d] must be an object", i)
+			}
+			if name, _ := m["name"].(string); name == "" {
+				return fmt.Sprintf("collections[%d].name is required", i)
+			}
+			vars, _ := m["variables"].([]interface{})
+			for j, v := range vars {
+				vm, ok := v.(map[string]interface{})
+				if !ok {
+					return fmt.Sprintf("collections[%d].variables[%d] must be an object", i, j)
+				}
+				if name, _ := vm["name"].(string); name == "" {
+					return fmt.Sprintf("collections[%d].variables[%d].name is required", i, j)
+				}
+			}
+		}
+
+	case "bind_variables":
+		bindings, _ := params["bindings"].([]interface{})
+		if len(bindings) == 0 {
+			return "bindings must be a non-empty array"
+		}
+		for i, b := range bindings {
+			m, ok := b.(map[string]interface{})
+			if !ok {
+				return fmt.Sprintf("bindings[%d] must be an object", i)
+			}
+			if id, _ := m["nodeId"].(string); !ValidNodeID(id) {
+				return fmt.Sprintf("bindings[%d].nodeId must use colon format e.g. 4029:12345", i)
+			}
+			if field, _ := m["field"].(string); field == "" {
+				return fmt.Sprintf("bindings[%d].field is required", i)
+			}
+			if _, ok := m["variable"]; !ok {
+				return fmt.Sprintf("bindings[%d].variable is required (use null to unbind)", i)
+			}
+		}
+
 	case "get_animations":
 		for _, id := range nodeIDs {
 			if !ValidNodeID(id) {

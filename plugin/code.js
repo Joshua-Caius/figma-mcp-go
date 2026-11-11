@@ -511,6 +511,95 @@ const serializeVariableValue = (value) => {
   return value;
 };
 
+// Variables (design tokens): write helpers for create_variables / bind_variables
+
+const VARIABLE_TYPES = ["COLOR", "FLOAT", "STRING", "BOOLEAN"];
+
+// variableIndex maps "Collection/variable/name" and raw ids to Variable objects.
+const variableIndex = async () => {
+  const collections = await figma.variables.getLocalVariableCollectionsAsync();
+  const byId = new Map(collections.map((c) => [c.id, c]));
+  const variables = await figma.variables.getLocalVariablesAsync();
+  const index = new Map();
+  for (const v of variables) {
+    const c = byId.get(v.variableCollectionId);
+    index.set(v.id, v);
+    if (c) index.set(`${c.name}/${v.name}`, v);
+  }
+  return { collections, index };
+};
+
+const resolveVariable = (index, ref) => {
+  const v = index.get(String(ref));
+  if (!v) throw new Error(`Variable not found: ${ref} (use "Collection/variable/name" or a variable id)`);
+  return v;
+};
+
+// toVariableValue converts a spec value for the given type. {alias: ref} becomes a VARIABLE_ALIAS.
+const toVariableValue = (type, value, index) => {
+  if (value && typeof value === "object" && "alias" in value) {
+    return figma.variables.createVariableAlias(resolveVariable(index, value.alias));
+  }
+  switch (type) {
+    case "COLOR": {
+      if (value && typeof value === "object" && "r" in value) return { r: value.r, g: value.g, b: value.b, a: value.a != null ? value.a : 1 };
+      const parsed = parseColor(value);
+      return Object.assign({}, parsed.color, { a: parsed.opacity });
+    }
+    case "FLOAT": {
+      const n = Number(value);
+      if (Number.isNaN(n)) throw new Error(`FLOAT value must be a number, got: ${value}`);
+      return n;
+    }
+    case "BOOLEAN":
+      return Boolean(value);
+    default:
+      return String(value);
+  }
+};
+
+// Shorthand bind fields that expand to several real VariableBindableNodeFields.
+const BIND_SHORTHANDS = {
+  cornerRadius: ["topLeftRadius", "topRightRadius", "bottomLeftRadius", "bottomRightRadius"],
+  padding: ["paddingTop", "paddingRight", "paddingBottom", "paddingLeft"],
+  paddingX: ["paddingLeft", "paddingRight"],
+  paddingY: ["paddingTop", "paddingBottom"],
+};
+
+// bindField binds (or with variable null, unbinds) one field on a node.
+// field: a node field ("itemSpacing", "cornerRadius", "width"...), "fills[i]" / "strokes[i]" for paint
+// colors, or "effects[i].color|radius|spread|offsetX|offsetY" for effect properties.
+const bindField = (node, field, variable) => {
+  const paint = /^(fills|strokes)\[(\d+)\]$/.exec(field);
+  if (paint) {
+    const key = paint[1];
+    const i = Number(paint[2]);
+    if (!(key in node) || node[key] === figma.mixed) throw new Error(`${node.name} has no ${key}`);
+    const list = node[key].slice();
+    if (!list[i]) throw new Error(`${node.name} has no ${field}`);
+    if (list[i].type !== "SOLID") throw new Error(`${field} on ${node.name} is ${list[i].type}; only SOLID paints take a color variable`);
+    list[i] = figma.variables.setBoundVariableForPaint(list[i], "color", variable);
+    node[key] = list;
+    return [field];
+  }
+  const effect = /^effects\[(\d+)\]\.(color|radius|spread|offsetX|offsetY)$/.exec(field);
+  if (effect) {
+    if (!("effects" in node)) throw new Error(`${node.name} has no effects`);
+    const list = node.effects.slice();
+    const i = Number(effect[1]);
+    if (!list[i]) throw new Error(`${node.name} has no effects[${i}]`);
+    list[i] = figma.variables.setBoundVariableForEffect(list[i], effect[2], variable);
+    node.effects = list;
+    return [field];
+  }
+  const fields = BIND_SHORTHANDS[field] || [field];
+  for (const f of fields) {
+    if (typeof node.setBoundVariable !== "function") throw new Error(`${node.name} (${node.type}) does not support variable bindings`);
+    node.setBoundVariable(f, variable);
+  }
+  return fields;
+};
+
 const handleRequest = async (request) => {
   try {
     switch (request.type) {
@@ -629,6 +718,98 @@ const handleRequest = async (request) => {
           })
         );
         return { type: request.type, requestId: request.requestId, data: { collections: variableData } };
+      }
+
+      case "create_variables": {
+        // Upserts collections, modes and variables. Collections and variables are matched by name, so reruns
+        // update values instead of duplicating. Aliases are resolved after every variable exists, so order is free.
+        const params = request.params || {};
+        let { collections: existing, index } = await variableIndex();
+        const result = { collections: [], variables: {}, removed: [] };
+        const pending = []; // [variable, modeId, type, rawValue] set once all variables exist
+
+        for (const spec of params.collections || []) {
+          if (!spec || !spec.name) throw new Error("each collection needs a name");
+          let collection = existing.find((c) => c.name === spec.name);
+          if (spec.remove) {
+            if (collection) { collection.remove(); result.removed.push(spec.name); }
+            continue;
+          }
+          if (!collection) {
+            collection = figma.variables.createVariableCollection(spec.name);
+            existing = existing.concat([collection]);
+          }
+          // Modes: first spec mode renames the default mode; the rest are added if missing.
+          const modeNames = Array.isArray(spec.modes) && spec.modes.length ? spec.modes : null;
+          if (modeNames) {
+            if (!collection.modes.some((m) => m.name === modeNames[0])) {
+              collection.renameMode(collection.modes[0].modeId, modeNames[0]);
+            }
+            for (const name of modeNames.slice(1)) {
+              if (!collection.modes.some((m) => m.name === name)) collection.addMode(name);
+            }
+          }
+          const modeId = (name) => {
+            const m = collection.modes.find((x) => x.name === name);
+            if (!m) throw new Error(`Mode "${name}" not in collection "${spec.name}" (modes: ${collection.modes.map((x) => x.name).join(", ")})`);
+            return m.modeId;
+          };
+
+          for (const vs of spec.variables || []) {
+            if (!vs || !vs.name) throw new Error(`a variable in "${spec.name}" is missing its name`);
+            const key = `${spec.name}/${vs.name}`;
+            let variable = index.get(key);
+            if (vs.remove) {
+              if (variable) { variable.remove(); index.delete(key); result.removed.push(key); }
+              continue;
+            }
+            const type = String(vs.type || (variable ? variable.resolvedType : "")).toUpperCase();
+            if (!VARIABLE_TYPES.includes(type)) throw new Error(`${key}: type must be one of ${VARIABLE_TYPES.join(", ")}`);
+            if (variable && variable.resolvedType !== type) throw new Error(`${key} already exists as ${variable.resolvedType}; remove it first to change type`);
+            if (!variable) {
+              variable = figma.variables.createVariable(vs.name, collection, type);
+              index.set(key, variable);
+              index.set(variable.id, variable);
+            }
+            if (vs.description !== undefined) variable.description = String(vs.description);
+            if (Array.isArray(vs.scopes)) variable.scopes = vs.scopes;
+            if (vs.hiddenFromPublishing !== undefined) variable.hiddenFromPublishing = Boolean(vs.hiddenFromPublishing);
+            if (vs.codeSyntax) for (const [platform, syntax] of Object.entries(vs.codeSyntax)) variable.setVariableCodeSyntax(platform, String(syntax));
+            // value applies to every mode; values: {modeName: value} sets modes individually.
+            if (vs.values && typeof vs.values === "object") {
+              for (const [mode, raw] of Object.entries(vs.values)) pending.push([variable, modeId(mode), type, raw, key]);
+            } else if (vs.value !== undefined) {
+              for (const m of collection.modes) pending.push([variable, m.modeId, type, vs.value, key]);
+            }
+            result.variables[key] = variable.id;
+          }
+          result.collections.push({ id: collection.id, name: collection.name, modes: collection.modes.map((m) => ({ id: m.modeId, name: m.name })) });
+        }
+
+        for (const [variable, modeId, type, raw, key] of pending) {
+          try {
+            variable.setValueForMode(modeId, toVariableValue(type, raw, index));
+          } catch (err) {
+            throw new Error(`${key}: ${err instanceof Error ? err.message : String(err)}`);
+          }
+        }
+        figma.commitUndo();
+        return { type: request.type, requestId: request.requestId, data: result };
+      }
+
+      case "bind_variables": {
+        // bindings: [{nodeId, field, variable}] — variable is "Collection/name", a variable id, or null to unbind.
+        const params = request.params || {};
+        const { index } = await variableIndex();
+        const bound = [];
+        for (const b of params.bindings || []) {
+          const node = await requireNode(b.nodeId);
+          const variable = b.variable == null ? null : resolveVariable(index, b.variable);
+          const fields = bindField(node, String(b.field), variable);
+          bound.push({ nodeId: node.id, name: node.name, fields, variable: variable ? variable.name : null });
+        }
+        figma.commitUndo();
+        return { type: request.type, requestId: request.requestId, data: { bound } };
       }
 
       case "get_screenshot": {
