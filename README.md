@@ -61,7 +61,7 @@ go version
 Run these one line at a time:
 
 ```powershell
-git clone https://github.com/Joshua-OA/figma-mcp-go.git
+git clone https://github.com/Joshua-Caius/figma-mcp-go.git
 cd figma-mcp-go
 go build -o bin\figma-mcp-go.exe .\cmd\figma-mcp-go
 (Resolve-Path .\bin\figma-mcp-go.exe).Path
@@ -159,7 +159,7 @@ You need [Go](https://go.dev/dl/) 1.23 or newer, Git, and the Figma desktop app.
 1. Build the server and print its full path:
 
    ```sh
-   git clone https://github.com/Joshua-OA/figma-mcp-go.git
+   git clone https://github.com/Joshua-Caius/figma-mcp-go.git
    cd figma-mcp-go
    go build -o bin/figma-mcp-go ./cmd/figma-mcp-go
    echo "$PWD/bin/figma-mcp-go"
