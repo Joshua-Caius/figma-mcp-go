@@ -314,6 +314,19 @@ const applyProps = async (node, props) => {
   if (has("fillRanges")) {
     for (const r of props.fillRanges) node.setRangeFills(r.start, r.end, await toPaints(r.fills));
   }
+  // TEXT: font per character range, e.g. [{start: 0, end: 17, fontStyle: "Bold", fontSize: 34}].
+  if (has("fontRanges")) {
+    for (const r of props.fontRanges) {
+      if (r.fontFamily || r.fontStyle) {
+        const cur = node.getRangeFontName(r.start, r.start + 1);
+        const fn = { family: r.fontFamily || cur.family, style: r.fontStyle || cur.style };
+        await loadFont(fn);
+        node.setRangeFontName(r.start, r.end, fn);
+      }
+      if (r.fontSize) node.setRangeFontSize(r.start, r.end, r.fontSize);
+      if (r.lineHeight) node.setRangeLineHeight(r.start, r.end, typeof r.lineHeight === "number" ? { unit: "PIXELS", value: r.lineHeight } : r.lineHeight);
+    }
+  }
   // fillsFrom copies another node's fills (e.g. to reuse an image fill without re-uploading it).
   if (has("fillsFrom")) {
     const src = await figma.getNodeByIdAsync(props.fillsFrom);
@@ -836,6 +849,94 @@ const handleRequest = async (request) => {
           })
         );
         return { type: request.type, requestId: request.requestId, data: { exports } };
+      }
+
+      case "save_version": {
+        // Adds a named entry to the file's version history (restorable from File → Show version history).
+        const p = request.params || {};
+        const v = await figma.saveVersionHistoryAsync(String(p.title || "Snapshot"), String(p.description || ""));
+        return { type: request.type, requestId: request.requestId, data: { versionId: v.id, title: p.title } };
+      }
+
+      case "get_image_fill": {
+        // Read-only: return the original bytes of each IMAGE fill on the node.
+        const node = await figma.getNodeByIdAsync(request.nodeIds[0]);
+        if (!node || !("fills" in node) || node.fills === figma.mixed) throw new Error("Node has no fills");
+        const images = [];
+        for (const p of node.fills) {
+          if (p.type !== "IMAGE" || !p.imageHash) continue;
+          const img = figma.getImageByHash(p.imageHash);
+          const bytes = await img.getBytesAsync();
+          images.push({ hash: p.imageHash, scaleMode: p.scaleMode, paintBlend: p.blendMode, paintOpacity: p.opacity, filters: p.filters, base64: figma.base64Encode(bytes) });
+        }
+        return { type: request.type, requestId: request.requestId, data: { images, blendMode: node.blendMode, opacity: node.opacity } };
+      }
+
+      case "get_layout_tree": {
+        // Read-only: compact layout tree for code export (auto layout, sizing, paints, text segments).
+        const root = await figma.getNodeByIdAsync(request.nodeIds[0]);
+        if (!root) throw new Error("Node not found");
+        const hex = (c) => "#" + [c.r, c.g, c.b].map((v) => Math.round(v * 255).toString(16).padStart(2, "0")).join("");
+        const paint = (p) => {
+          if (p.visible === false) return null;
+          if (p.type === "SOLID") return { type: "SOLID", color: hex(p.color), opacity: p.opacity };
+          if (p.type.startsWith("GRADIENT")) return { type: p.type, stops: p.gradientStops.map((s) => ({ color: hex(s.color), a: s.color.a, pos: s.position })), transform: p.gradientTransform };
+          if (p.type === "IMAGE") return { type: "IMAGE", hash: p.imageHash, scaleMode: p.scaleMode };
+          return { type: p.type };
+        };
+        const paints = (arr) => (arr === figma.mixed || !arr) ? [] : arr.map(paint).filter(Boolean);
+        const walk = (n) => {
+          const o = { id: n.id, type: n.type, name: n.name, w: n.width, h: n.height, x: n.x, y: n.y };
+          if (n.visible === false) o.hidden = true;
+          if ("opacity" in n && n.opacity !== 1) o.opacity = n.opacity;
+          if ("layoutPositioning" in n && n.layoutPositioning === "ABSOLUTE") o.abs = true;
+          if ("layoutSizingHorizontal" in n) { o.sh = n.layoutSizingHorizontal; o.sv = n.layoutSizingVertical; }
+          if ("layoutMode" in n && n.layoutMode !== "NONE") {
+            o.layout = { mode: n.layoutMode, gap: n.itemSpacing, pt: n.paddingTop, pr: n.paddingRight, pb: n.paddingBottom, pl: n.paddingLeft,
+              main: n.primaryAxisAlignItems, cross: n.counterAxisAlignItems, wrap: n.layoutWrap, sil: n.strokesIncludedInLayout };
+          }
+          if ("clipsContent" in n) o.clip = n.clipsContent;
+          if ("fills" in n) { const f = paints(n.fills); if (f.length) o.fills = f; }
+          if ("strokes" in n) { const s = paints(n.strokes); if (s.length) { o.strokes = s; o.sw = n.strokeWeight === figma.mixed ? 1 : n.strokeWeight; o.salign = n.strokeAlign; if (n.dashPattern && n.dashPattern.length) o.dash = n.dashPattern; } }
+          if ("cornerRadius" in n) {
+            if (n.cornerRadius === figma.mixed) o.radii = [n.topLeftRadius, n.topRightRadius, n.bottomRightRadius, n.bottomLeftRadius];
+            else if (n.cornerRadius) o.radius = n.cornerRadius;
+          }
+          if ("effects" in n && n.effects.length) o.effects = n.effects.filter((e) => e.visible !== false).map((e) => ({ type: e.type, radius: e.radius, color: e.color ? hex(e.color) : undefined, a: e.color ? e.color.a : undefined, x: e.offset ? e.offset.x : undefined, y: e.offset ? e.offset.y : undefined, spread: e.spread }));
+          if (n.type === "TEXT") {
+            o.chars = n.characters; o.align = n.textAlignHorizontal; o.autoResize = n.textAutoResize;
+            o.segs = n.getStyledTextSegments(["fontName", "fontSize", "lineHeight", "letterSpacing", "fills", "textDecoration", "textCase"]).map((s) => ({
+              text: s.characters, family: s.fontName.family, style: s.fontName.style, size: s.fontSize,
+              lh: s.lineHeight.unit === "AUTO" ? null : (s.lineHeight.unit === "PIXELS" ? s.lineHeight.value + "px" : s.lineHeight.value + "%"),
+              ls: s.letterSpacing.unit === "PIXELS" ? s.letterSpacing.value : s.letterSpacing.value * s.fontSize / 100,
+              fills: paints(s.fills), deco: s.textDecoration, case: s.textCase }));
+          }
+          if (n.name.startsWith("icon/") && "findOne" in n) {
+            const v = n.findOne((c) => "fills" in c && c.fills !== figma.mixed && c.fills.some((f) => f.type === "SOLID" && f.visible !== false));
+            const vs = n.findOne((c) => "strokes" in c && c.strokes.some((f) => f.type === "SOLID" && f.visible !== false));
+            const src = v ? v.fills.find((f) => f.type === "SOLID") : (vs ? vs.strokes.find((f) => f.type === "SOLID") : null);
+            if (src) o.iconColor = hex(src.color);
+          }
+          if ("children" in n && !(n.name.startsWith("icon/") || n.type === "VECTOR" || n.type === "BOOLEAN_OPERATION")) o.children = n.children.map(walk);
+          return o;
+        };
+        return { type: request.type, requestId: request.requestId, data: walk(root) };
+      }
+
+      case "get_text_segments": {
+        // Read-only: styled text segments (font, size, weight, line height, letter spacing, fills) for every TEXT under the node.
+        const root = await figma.getNodeByIdAsync(request.nodeIds[0]);
+        if (!root) throw new Error("Node not found");
+        const texts = root.type === "TEXT" ? [root] : root.findAll((n) => n.type === "TEXT");
+        const out = texts.map((t) => ({
+          id: t.id,
+          segments: t.getStyledTextSegments(["fontName", "fontSize", "fontWeight", "lineHeight", "letterSpacing", "fills", "textCase", "textDecoration"]).map((s) => ({
+            start: s.start, end: s.end, text: s.characters, font: s.fontName, size: s.fontSize, weight: s.fontWeight,
+            lineHeight: s.lineHeight, letterSpacing: s.letterSpacing, textCase: s.textCase, deco: s.textDecoration,
+            fills: s.fills.map((f) => f.type === "SOLID" ? { r: f.color.r, g: f.color.g, b: f.color.b, o: f.opacity } : { type: f.type }),
+          })),
+        }));
+        return { type: request.type, requestId: request.requestId, data: { texts: out } };
       }
 
       case "get_nodes_info": {

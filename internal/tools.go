@@ -409,7 +409,7 @@ const nodePropsDoc = `Supported props (all optional):
 - flowStartName (top-level frame): marks it as a prototype flow start with that name; "" removes it
 - Auto layout: layoutMode (NONE|HORIZONTAL|VERTICAL), layoutWrap, itemSpacing, counterAxisSpacing, padding (number or {top,right,bottom,left}), primaryAxisAlignItems (MIN|CENTER|MAX|SPACE_BETWEEN), counterAxisAlignItems (MIN|CENTER|MAX|BASELINE), primaryAxisSizingMode / counterAxisSizingMode (FIXED|AUTO)
 - Child of auto layout: layoutSizingHorizontal / layoutSizingVertical (FIXED|HUG|FILL), layoutPositioning (AUTO|ABSOLUTE)
-- TEXT: fillRanges ([{start, end, fills}] colours part of the text), characters, fontSize, fontFamily, fontStyle (e.g. "Bold"), textDecoration (NONE|UNDERLINE|STRIKETHROUGH), textAlignHorizontal, textAlignVertical, textAutoResize, lineHeight (px or {unit,value}), letterSpacing
+- TEXT: fillRanges ([{start, end, fills}] colours part of the text), fontRanges ([{start, end, fontFamily?, fontStyle?, fontSize?, lineHeight?}] styles part of the text), characters, fontSize, fontFamily, fontStyle (e.g. "Bold"), textDecoration (NONE|UNDERLINE|STRIKETHROUGH), textAlignHorizontal, textAlignVertical, textAutoResize, lineHeight (px or {unit,value}), letterSpacing
 All changes can be undone in Figma with Cmd+Z.`
 
 // passParams creates a handler that forwards all tool arguments as params.
