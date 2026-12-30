@@ -314,6 +314,19 @@ const applyProps = async (node, props) => {
   if (has("fillRanges")) {
     for (const r of props.fillRanges) node.setRangeFills(r.start, r.end, await toPaints(r.fills));
   }
+  // TEXT: font per character range, e.g. [{start: 0, end: 17, fontStyle: "Bold", fontSize: 34}].
+  if (has("fontRanges")) {
+    for (const r of props.fontRanges) {
+      if (r.fontFamily || r.fontStyle) {
+        const cur = node.getRangeFontName(r.start, r.start + 1);
+        const fn = { family: r.fontFamily || cur.family, style: r.fontStyle || cur.style };
+        await loadFont(fn);
+        node.setRangeFontName(r.start, r.end, fn);
+      }
+      if (r.fontSize) node.setRangeFontSize(r.start, r.end, r.fontSize);
+      if (r.lineHeight) node.setRangeLineHeight(r.start, r.end, typeof r.lineHeight === "number" ? { unit: "PIXELS", value: r.lineHeight } : r.lineHeight);
+    }
+  }
   // fillsFrom copies another node's fills (e.g. to reuse an image fill without re-uploading it).
   if (has("fillsFrom")) {
     const src = await figma.getNodeByIdAsync(props.fillsFrom);
@@ -413,6 +426,80 @@ const requireNode = async (nodeId) => {
 
 const summarize = (node) => ({ id: node.id, name: node.name, type: node.type, bounds: getBounds(node) });
 
+// Motion (beta API): keyframe tracks and animation styles on a node's timeline
+
+const requireMotion = () => {
+  if (!figma.motion) throw new Error("Figma Motion API is not available here (needs a Figma version with Motion, Design mode)");
+};
+
+// motionField maps a track's property to a KeyframeField: "OPACITY", "fills[0]", "effects[1].RADIUS", or a raw field object.
+const motionField = (track) => {
+  if (track.field) return track.field;
+  const m = /^(fills|strokes|effects)\[(\d+)\](?:\.(\w+))?$/.exec(track.property || "");
+  if (m) {
+    const field = { type: "INDEXED_ITEM", collection: m[1], index: Number(m[2]) };
+    if (m[3]) field.field = m[3];
+    return field;
+  }
+  if (!track.property) throw new Error("each track needs property (e.g. OPACITY, TRANSLATION_X) or field");
+  return { type: "PROPERTY", name: track.property };
+};
+
+// motionValue turns shorthand values into a KeyframeValue: number, boolean, "#RRGGBB[AA]", {x,y}, {r,g,b,a}, or a raw {type, value}.
+const motionValue = (v) => {
+  if (typeof v === "number") return { type: "FLOAT", value: v };
+  if (typeof v === "boolean") return { type: "BOOL", value: v };
+  if (typeof v === "string") {
+    if (v.startsWith("#")) {
+      const { color, opacity } = parseColor(v);
+      return { type: "COLOR", value: Object.assign({}, color, { a: opacity }) };
+    }
+    return { type: "TEXT_DATA", value: v };
+  }
+  if (v && typeof v === "object") {
+    if ("type" in v) return v;
+    if ("r" in v) return { type: "COLOR", value: { r: v.r, g: v.g, b: v.b, a: "a" in v ? v.a : 1 } };
+    if ("x" in v && "y" in v) return { type: "VECTOR", value: { x: v.x, y: v.y } };
+  }
+  throw new Error(`Unsupported keyframe value: ${JSON.stringify(v)}`);
+};
+
+// motionEasing accepts a preset name ("EASE_OUT", "GENTLE"...), a cubic bezier [x1,y1,x2,y2],
+// a spring {bounce} or {mass, stiffness, damping}, or a raw MotionEasing object.
+const motionEasing = (e) => {
+  if (e === undefined || e === null) return undefined;
+  if (typeof e === "string") return { type: e };
+  if (Array.isArray(e)) {
+    return { type: "CUSTOM_CUBIC_BEZIER", easingFunctionCubicBezier: { x1: e[0], y1: e[1], x2: e[2], y2: e[3] } };
+  }
+  if ("stiffness" in e) {
+    const bounce = figma.motion.physicalSpringToNormalized({ mass: e.mass || 1, stiffness: e.stiffness, damping: e.damping });
+    return { type: "CUSTOM_SPRING", easingFunctionSpring: { bounce } };
+  }
+  if ("bounce" in e && !("type" in e)) return { type: "CUSTOM_SPRING", easingFunctionSpring: { bounce: e.bounce } };
+  return e;
+};
+
+const findAnimationStyle = (spec) => {
+  if (spec.styleId) return spec.styleId;
+  const wanted = String(spec.style || "").toLowerCase();
+  const style = figma.motion.figmaAnimationStyles().find((s) => s.name.toLowerCase() === wanted);
+  if (!style) throw new Error(`Animation style not found: ${spec.style} (see get_animations for availableStyles)`);
+  return style.styleId;
+};
+
+// plain drops non-JSON values (Motion objects can carry symbols/functions).
+const plain = (v) => (v === undefined ? undefined : JSON.parse(JSON.stringify(v)));
+
+const serializeMotion = (node) => ({
+  id: node.id,
+  name: node.name,
+  timelines: plain(node.timelines),
+  animationStyles: plain(node.animationStyles),
+  manualKeyframeTracks: plain(node.manualKeyframeTracks),
+  animations: plain(node.animations),
+});
+
 // Plugin core
 
 const sendStatus = () => {
@@ -435,6 +522,95 @@ const serializeVariableValue = (value) => {
     }
   }
   return value;
+};
+
+// Variables (design tokens): write helpers for create_variables / bind_variables
+
+const VARIABLE_TYPES = ["COLOR", "FLOAT", "STRING", "BOOLEAN"];
+
+// variableIndex maps "Collection/variable/name" and raw ids to Variable objects.
+const variableIndex = async () => {
+  const collections = await figma.variables.getLocalVariableCollectionsAsync();
+  const byId = new Map(collections.map((c) => [c.id, c]));
+  const variables = await figma.variables.getLocalVariablesAsync();
+  const index = new Map();
+  for (const v of variables) {
+    const c = byId.get(v.variableCollectionId);
+    index.set(v.id, v);
+    if (c) index.set(`${c.name}/${v.name}`, v);
+  }
+  return { collections, index };
+};
+
+const resolveVariable = (index, ref) => {
+  const v = index.get(String(ref));
+  if (!v) throw new Error(`Variable not found: ${ref} (use "Collection/variable/name" or a variable id)`);
+  return v;
+};
+
+// toVariableValue converts a spec value for the given type. {alias: ref} becomes a VARIABLE_ALIAS.
+const toVariableValue = (type, value, index) => {
+  if (value && typeof value === "object" && "alias" in value) {
+    return figma.variables.createVariableAlias(resolveVariable(index, value.alias));
+  }
+  switch (type) {
+    case "COLOR": {
+      if (value && typeof value === "object" && "r" in value) return { r: value.r, g: value.g, b: value.b, a: value.a != null ? value.a : 1 };
+      const parsed = parseColor(value);
+      return Object.assign({}, parsed.color, { a: parsed.opacity });
+    }
+    case "FLOAT": {
+      const n = Number(value);
+      if (Number.isNaN(n)) throw new Error(`FLOAT value must be a number, got: ${value}`);
+      return n;
+    }
+    case "BOOLEAN":
+      return Boolean(value);
+    default:
+      return String(value);
+  }
+};
+
+// Shorthand bind fields that expand to several real VariableBindableNodeFields.
+const BIND_SHORTHANDS = {
+  cornerRadius: ["topLeftRadius", "topRightRadius", "bottomLeftRadius", "bottomRightRadius"],
+  padding: ["paddingTop", "paddingRight", "paddingBottom", "paddingLeft"],
+  paddingX: ["paddingLeft", "paddingRight"],
+  paddingY: ["paddingTop", "paddingBottom"],
+};
+
+// bindField binds (or with variable null, unbinds) one field on a node.
+// field: a node field ("itemSpacing", "cornerRadius", "width"...), "fills[i]" / "strokes[i]" for paint
+// colors, or "effects[i].color|radius|spread|offsetX|offsetY" for effect properties.
+const bindField = (node, field, variable) => {
+  const paint = /^(fills|strokes)\[(\d+)\]$/.exec(field);
+  if (paint) {
+    const key = paint[1];
+    const i = Number(paint[2]);
+    if (!(key in node) || node[key] === figma.mixed) throw new Error(`${node.name} has no ${key}`);
+    const list = node[key].slice();
+    if (!list[i]) throw new Error(`${node.name} has no ${field}`);
+    if (list[i].type !== "SOLID") throw new Error(`${field} on ${node.name} is ${list[i].type}; only SOLID paints take a color variable`);
+    list[i] = figma.variables.setBoundVariableForPaint(list[i], "color", variable);
+    node[key] = list;
+    return [field];
+  }
+  const effect = /^effects\[(\d+)\]\.(color|radius|spread|offsetX|offsetY)$/.exec(field);
+  if (effect) {
+    if (!("effects" in node)) throw new Error(`${node.name} has no effects`);
+    const list = node.effects.slice();
+    const i = Number(effect[1]);
+    if (!list[i]) throw new Error(`${node.name} has no effects[${i}]`);
+    list[i] = figma.variables.setBoundVariableForEffect(list[i], effect[2], variable);
+    node.effects = list;
+    return [field];
+  }
+  const fields = BIND_SHORTHANDS[field] || [field];
+  for (const f of fields) {
+    if (typeof node.setBoundVariable !== "function") throw new Error(`${node.name} (${node.type}) does not support variable bindings`);
+    node.setBoundVariable(f, variable);
+  }
+  return fields;
 };
 
 const handleRequest = async (request) => {
@@ -557,6 +733,98 @@ const handleRequest = async (request) => {
         return { type: request.type, requestId: request.requestId, data: { collections: variableData } };
       }
 
+      case "create_variables": {
+        // Upserts collections, modes and variables. Collections and variables are matched by name, so reruns
+        // update values instead of duplicating. Aliases are resolved after every variable exists, so order is free.
+        const params = request.params || {};
+        let { collections: existing, index } = await variableIndex();
+        const result = { collections: [], variables: {}, removed: [] };
+        const pending = []; // [variable, modeId, type, rawValue] set once all variables exist
+
+        for (const spec of params.collections || []) {
+          if (!spec || !spec.name) throw new Error("each collection needs a name");
+          let collection = existing.find((c) => c.name === spec.name);
+          if (spec.remove) {
+            if (collection) { collection.remove(); result.removed.push(spec.name); }
+            continue;
+          }
+          if (!collection) {
+            collection = figma.variables.createVariableCollection(spec.name);
+            existing = existing.concat([collection]);
+          }
+          // Modes: first spec mode renames the default mode; the rest are added if missing.
+          const modeNames = Array.isArray(spec.modes) && spec.modes.length ? spec.modes : null;
+          if (modeNames) {
+            if (!collection.modes.some((m) => m.name === modeNames[0])) {
+              collection.renameMode(collection.modes[0].modeId, modeNames[0]);
+            }
+            for (const name of modeNames.slice(1)) {
+              if (!collection.modes.some((m) => m.name === name)) collection.addMode(name);
+            }
+          }
+          const modeId = (name) => {
+            const m = collection.modes.find((x) => x.name === name);
+            if (!m) throw new Error(`Mode "${name}" not in collection "${spec.name}" (modes: ${collection.modes.map((x) => x.name).join(", ")})`);
+            return m.modeId;
+          };
+
+          for (const vs of spec.variables || []) {
+            if (!vs || !vs.name) throw new Error(`a variable in "${spec.name}" is missing its name`);
+            const key = `${spec.name}/${vs.name}`;
+            let variable = index.get(key);
+            if (vs.remove) {
+              if (variable) { variable.remove(); index.delete(key); result.removed.push(key); }
+              continue;
+            }
+            const type = String(vs.type || (variable ? variable.resolvedType : "")).toUpperCase();
+            if (!VARIABLE_TYPES.includes(type)) throw new Error(`${key}: type must be one of ${VARIABLE_TYPES.join(", ")}`);
+            if (variable && variable.resolvedType !== type) throw new Error(`${key} already exists as ${variable.resolvedType}; remove it first to change type`);
+            if (!variable) {
+              variable = figma.variables.createVariable(vs.name, collection, type);
+              index.set(key, variable);
+              index.set(variable.id, variable);
+            }
+            if (vs.description !== undefined) variable.description = String(vs.description);
+            if (Array.isArray(vs.scopes)) variable.scopes = vs.scopes;
+            if (vs.hiddenFromPublishing !== undefined) variable.hiddenFromPublishing = Boolean(vs.hiddenFromPublishing);
+            if (vs.codeSyntax) for (const [platform, syntax] of Object.entries(vs.codeSyntax)) variable.setVariableCodeSyntax(platform, String(syntax));
+            // value applies to every mode; values: {modeName: value} sets modes individually.
+            if (vs.values && typeof vs.values === "object") {
+              for (const [mode, raw] of Object.entries(vs.values)) pending.push([variable, modeId(mode), type, raw, key]);
+            } else if (vs.value !== undefined) {
+              for (const m of collection.modes) pending.push([variable, m.modeId, type, vs.value, key]);
+            }
+            result.variables[key] = variable.id;
+          }
+          result.collections.push({ id: collection.id, name: collection.name, modes: collection.modes.map((m) => ({ id: m.modeId, name: m.name })) });
+        }
+
+        for (const [variable, modeId, type, raw, key] of pending) {
+          try {
+            variable.setValueForMode(modeId, toVariableValue(type, raw, index));
+          } catch (err) {
+            throw new Error(`${key}: ${err instanceof Error ? err.message : String(err)}`);
+          }
+        }
+        figma.commitUndo();
+        return { type: request.type, requestId: request.requestId, data: result };
+      }
+
+      case "bind_variables": {
+        // bindings: [{nodeId, field, variable}] — variable is "Collection/name", a variable id, or null to unbind.
+        const params = request.params || {};
+        const { index } = await variableIndex();
+        const bound = [];
+        for (const b of params.bindings || []) {
+          const node = await requireNode(b.nodeId);
+          const variable = b.variable == null ? null : resolveVariable(index, b.variable);
+          const fields = bindField(node, String(b.field), variable);
+          bound.push({ nodeId: node.id, name: node.name, fields, variable: variable ? variable.name : null });
+        }
+        figma.commitUndo();
+        return { type: request.type, requestId: request.requestId, data: { bound } };
+      }
+
       case "get_screenshot": {
         const format = (request.params && request.params.format) ? request.params.format : "PNG";
         const scale = (request.params && request.params.scale != null) ? request.params.scale : 2;
@@ -581,6 +849,94 @@ const handleRequest = async (request) => {
           })
         );
         return { type: request.type, requestId: request.requestId, data: { exports } };
+      }
+
+      case "save_version": {
+        // Adds a named entry to the file's version history (restorable from File → Show version history).
+        const p = request.params || {};
+        const v = await figma.saveVersionHistoryAsync(String(p.title || "Snapshot"), String(p.description || ""));
+        return { type: request.type, requestId: request.requestId, data: { versionId: v.id, title: p.title } };
+      }
+
+      case "get_image_fill": {
+        // Read-only: return the original bytes of each IMAGE fill on the node.
+        const node = await figma.getNodeByIdAsync(request.nodeIds[0]);
+        if (!node || !("fills" in node) || node.fills === figma.mixed) throw new Error("Node has no fills");
+        const images = [];
+        for (const p of node.fills) {
+          if (p.type !== "IMAGE" || !p.imageHash) continue;
+          const img = figma.getImageByHash(p.imageHash);
+          const bytes = await img.getBytesAsync();
+          images.push({ hash: p.imageHash, scaleMode: p.scaleMode, paintBlend: p.blendMode, paintOpacity: p.opacity, filters: p.filters, base64: figma.base64Encode(bytes) });
+        }
+        return { type: request.type, requestId: request.requestId, data: { images, blendMode: node.blendMode, opacity: node.opacity } };
+      }
+
+      case "get_layout_tree": {
+        // Read-only: compact layout tree for code export (auto layout, sizing, paints, text segments).
+        const root = await figma.getNodeByIdAsync(request.nodeIds[0]);
+        if (!root) throw new Error("Node not found");
+        const hex = (c) => "#" + [c.r, c.g, c.b].map((v) => Math.round(v * 255).toString(16).padStart(2, "0")).join("");
+        const paint = (p) => {
+          if (p.visible === false) return null;
+          if (p.type === "SOLID") return { type: "SOLID", color: hex(p.color), opacity: p.opacity };
+          if (p.type.startsWith("GRADIENT")) return { type: p.type, stops: p.gradientStops.map((s) => ({ color: hex(s.color), a: s.color.a, pos: s.position })), transform: p.gradientTransform };
+          if (p.type === "IMAGE") return { type: "IMAGE", hash: p.imageHash, scaleMode: p.scaleMode };
+          return { type: p.type };
+        };
+        const paints = (arr) => (arr === figma.mixed || !arr) ? [] : arr.map(paint).filter(Boolean);
+        const walk = (n) => {
+          const o = { id: n.id, type: n.type, name: n.name, w: n.width, h: n.height, x: n.x, y: n.y };
+          if (n.visible === false) o.hidden = true;
+          if ("opacity" in n && n.opacity !== 1) o.opacity = n.opacity;
+          if ("layoutPositioning" in n && n.layoutPositioning === "ABSOLUTE") o.abs = true;
+          if ("layoutSizingHorizontal" in n) { o.sh = n.layoutSizingHorizontal; o.sv = n.layoutSizingVertical; }
+          if ("layoutMode" in n && n.layoutMode !== "NONE") {
+            o.layout = { mode: n.layoutMode, gap: n.itemSpacing, pt: n.paddingTop, pr: n.paddingRight, pb: n.paddingBottom, pl: n.paddingLeft,
+              main: n.primaryAxisAlignItems, cross: n.counterAxisAlignItems, wrap: n.layoutWrap, sil: n.strokesIncludedInLayout };
+          }
+          if ("clipsContent" in n) o.clip = n.clipsContent;
+          if ("fills" in n) { const f = paints(n.fills); if (f.length) o.fills = f; }
+          if ("strokes" in n) { const s = paints(n.strokes); if (s.length) { o.strokes = s; o.sw = n.strokeWeight === figma.mixed ? 1 : n.strokeWeight; o.salign = n.strokeAlign; if (n.dashPattern && n.dashPattern.length) o.dash = n.dashPattern; } }
+          if ("cornerRadius" in n) {
+            if (n.cornerRadius === figma.mixed) o.radii = [n.topLeftRadius, n.topRightRadius, n.bottomRightRadius, n.bottomLeftRadius];
+            else if (n.cornerRadius) o.radius = n.cornerRadius;
+          }
+          if ("effects" in n && n.effects.length) o.effects = n.effects.filter((e) => e.visible !== false).map((e) => ({ type: e.type, radius: e.radius, color: e.color ? hex(e.color) : undefined, a: e.color ? e.color.a : undefined, x: e.offset ? e.offset.x : undefined, y: e.offset ? e.offset.y : undefined, spread: e.spread }));
+          if (n.type === "TEXT") {
+            o.chars = n.characters; o.align = n.textAlignHorizontal; o.autoResize = n.textAutoResize;
+            o.segs = n.getStyledTextSegments(["fontName", "fontSize", "lineHeight", "letterSpacing", "fills", "textDecoration", "textCase"]).map((s) => ({
+              text: s.characters, family: s.fontName.family, style: s.fontName.style, size: s.fontSize,
+              lh: s.lineHeight.unit === "AUTO" ? null : (s.lineHeight.unit === "PIXELS" ? s.lineHeight.value + "px" : s.lineHeight.value + "%"),
+              ls: s.letterSpacing.unit === "PIXELS" ? s.letterSpacing.value : s.letterSpacing.value * s.fontSize / 100,
+              fills: paints(s.fills), deco: s.textDecoration, case: s.textCase }));
+          }
+          if (n.name.startsWith("icon/") && "findOne" in n) {
+            const v = n.findOne((c) => "fills" in c && c.fills !== figma.mixed && c.fills.some((f) => f.type === "SOLID" && f.visible !== false));
+            const vs = n.findOne((c) => "strokes" in c && c.strokes.some((f) => f.type === "SOLID" && f.visible !== false));
+            const src = v ? v.fills.find((f) => f.type === "SOLID") : (vs ? vs.strokes.find((f) => f.type === "SOLID") : null);
+            if (src) o.iconColor = hex(src.color);
+          }
+          if ("children" in n && !(n.name.startsWith("icon/") || n.type === "VECTOR" || n.type === "BOOLEAN_OPERATION")) o.children = n.children.map(walk);
+          return o;
+        };
+        return { type: request.type, requestId: request.requestId, data: walk(root) };
+      }
+
+      case "get_text_segments": {
+        // Read-only: styled text segments (font, size, weight, line height, letter spacing, fills) for every TEXT under the node.
+        const root = await figma.getNodeByIdAsync(request.nodeIds[0]);
+        if (!root) throw new Error("Node not found");
+        const texts = root.type === "TEXT" ? [root] : root.findAll((n) => n.type === "TEXT");
+        const out = texts.map((t) => ({
+          id: t.id,
+          segments: t.getStyledTextSegments(["fontName", "fontSize", "fontWeight", "lineHeight", "letterSpacing", "fills", "textCase", "textDecoration"]).map((s) => ({
+            start: s.start, end: s.end, text: s.characters, font: s.fontName, size: s.fontSize, weight: s.fontWeight,
+            lineHeight: s.lineHeight, letterSpacing: s.letterSpacing, textCase: s.textCase, deco: s.textDecoration,
+            fills: s.fills.map((f) => f.type === "SOLID" ? { r: f.color.r, g: f.color.g, b: f.color.b, o: f.opacity } : { type: f.type }),
+          })),
+        }));
+        return { type: request.type, requestId: request.requestId, data: { texts: out } };
       }
 
       case "get_nodes_info": {
@@ -760,6 +1116,76 @@ const handleRequest = async (request) => {
         await applyProps(instance, { x: params.x, y: params.y, name: params.name });
         figma.commitUndo();
         return { type: request.type, requestId: request.requestId, data: summarize(instance) };
+      }
+
+      case "animate_nodes": {
+        requireMotion();
+        const params = request.params;
+        const touched = new Map(); // nodeId -> { node, end } so timelines can be grown to fit
+        const touch = (node, end) => {
+          const prev = touched.get(node.id);
+          touched.set(node.id, { node, end: Math.max(end, prev ? prev.end : 0) });
+        };
+        const applied = [];
+        for (const t of params.tracks || []) {
+          const node = await requireNode(t.nodeId);
+          const field = motionField(t);
+          if (t.remove) {
+            node.removeManualKeyframeTrack(field);
+            applied.push({ nodeId: node.id, field, removed: true });
+            continue;
+          }
+          if (!Array.isArray(t.keyframes) || t.keyframes.length === 0) throw new Error(`track on ${t.nodeId} needs keyframes`);
+          const keyframes = t.keyframes.map((k) => {
+            const kf = { timelinePosition: k.time, value: motionValue(k.value) };
+            const easing = motionEasing(k.easing);
+            if (easing) kf.easing = easing;
+            return kf;
+          });
+          const track = { keyframes };
+          if (t.baseValue !== undefined) track.baseValue = motionValue(t.baseValue);
+          node.applyManualKeyframeTrack(field, track);
+          touch(node, Math.max(...t.keyframes.map((k) => k.time)));
+          applied.push({ nodeId: node.id, field, keyframes: keyframes.length });
+        }
+        for (const s of params.styles || []) {
+          const node = await requireNode(s.nodeId);
+          if (s.remove) {
+            node.removeAnimationStyle(s.remove);
+            applied.push({ nodeId: node.id, removedStyle: s.remove });
+            continue;
+          }
+          const config = {};
+          for (const key of ["type", "duration", "timelineOffset", "props"]) if (s[key] !== undefined) config[key] = s[key];
+          const appliedId = node.applyAnimationStyle(findAnimationStyle(s), config);
+          touch(node, (s.timelineOffset || 0) + (s.duration || 0));
+          applied.push({ nodeId: node.id, appliedStyleId: appliedId });
+        }
+        // Grow each touched timeline to fit its keyframes; an explicit duration wins.
+        const timelines = {};
+        for (const { node, end } of touched.values()) {
+          for (const tl of node.timelines) {
+            const target = params.duration > 0 ? params.duration : Math.max(tl.duration, end);
+            if (target > 0 && target !== tl.duration) node.setTimelineDuration(tl.id, target);
+            timelines[tl.id] = target;
+          }
+        }
+        figma.commitUndo();
+        return { type: request.type, requestId: request.requestId, data: { applied, timelines } };
+      }
+
+      case "get_animations": {
+        requireMotion();
+        const nodes = await Promise.all((request.nodeIds || []).map((id) => requireNode(id)));
+        return {
+          type: request.type,
+          requestId: request.requestId,
+          data: {
+            playheadPosition: figma.motion.playheadPosition,
+            availableStyles: plain(figma.motion.figmaAnimationStyles()),
+            nodes: nodes.map(serializeMotion),
+          },
+        };
       }
 
       case "set_selection": {

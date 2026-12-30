@@ -118,6 +118,31 @@ func RegisterTools(s *server.MCPServer, node *Node) {
 		mcp.WithDescription("Get all local variable definitions: collections, modes, and values. Variables are Figma's design token system."),
 	), makeHandler(node, "get_variable_defs", nil, nil))
 
+	s.AddTool(mcp.NewTool("create_variables",
+		mcp.WithDescription(`Create or update local variables (design tokens). Upserts by name: an existing collection or variable with the same name is reused and its values updated, so reruns don't duplicate.
+- collections: [{name, modes?: ["Light", "Dark"], variables: [...], remove?: true}]. The first mode renames the default mode; others are added.
+- variable: {name ("color/surface/screen" — slashes make groups), type: COLOR|FLOAT|STRING|BOOLEAN, value (every mode) or values: {modeName: value}, description?, scopes?: ["CORNER_RADIUS", "GAP", "ALL_FILLS", ...], codeSyntax?: {WEB: "var(--x)"}, hiddenFromPublishing?, remove?: true}.
+- value: COLOR "#RRGGBB" / "#RRGGBBAA", FLOAT number, STRING, BOOLEAN, or {alias: "Collection/variable/name"} (or a variable id) to reference another variable. Aliases resolve after all variables are created, so order doesn't matter.
+One undo step.`),
+		mcp.WithArray("collections",
+			mcp.Required(),
+			mcp.Description(`e.g. [{"name":"Primitives","variables":[{"name":"orange/500","type":"COLOR","value":"#FF7A1A"}]},{"name":"Semantic","variables":[{"name":"accent","type":"COLOR","value":{"alias":"Primitives/orange/500"}}]}]`),
+			mcp.Items(map[string]interface{}{"type": "object"}),
+		),
+	), passParams(node, "create_variables"))
+
+	s.AddTool(mcp.NewTool("bind_variables",
+		mcp.WithDescription(`Bind variables to node properties so the design uses tokens. Each binding: {nodeId, field, variable}.
+- field: a node field — width, height, itemSpacing, counterAxisSpacing, paddingTop/Right/Bottom/Left, topLeftRadius..., strokeWeight, opacity, visible, characters, minWidth... — or shorthands cornerRadius (all 4 corners), padding, paddingX, paddingY; "fills[0]" / "strokes[0]" to bind a SOLID paint's color; "effects[0].color" (or radius, spread, offsetX, offsetY) for effects.
+- variable: "Collection/variable/name" or a variable id; null unbinds.
+One undo step.`),
+		mcp.WithArray("bindings",
+			mcp.Required(),
+			mcp.Description(`e.g. [{"nodeId":"10:5931","field":"cornerRadius","variable":"Layout/radius/board"},{"nodeId":"10:5931","field":"fills[0]","variable":"Semantic/surface/screen"}]`),
+			mcp.Items(map[string]interface{}{"type": "object"}),
+		),
+	), passParams(node, "bind_variables"))
+
 	s.AddTool(mcp.NewTool("get_local_components",
 		mcp.WithDescription("Get all components defined in the current Figma file."),
 	), makeHandler(node, "get_local_components", nil, nil))
@@ -193,7 +218,7 @@ Types: FRAME, RECTANGLE, ELLIPSE, LINE, TEXT, COMPONENT, SVG (pass the markup in
 			mcp.Description("List of node specs to create, e.g. [{\"type\":\"FRAME\",\"name\":\"Card\",\"width\":320,\"height\":200,\"fills\":\"#FFFFFF\",\"layoutMode\":\"VERTICAL\",\"padding\":16,\"children\":[{\"type\":\"TEXT\",\"characters\":\"Hello\",\"fontSize\":24}]}]"),
 			mcp.Items(map[string]interface{}{"type": "object"}),
 		),
-	), passParams(node, "create_nodes"))
+	), passParamsWithImages(node, "create_nodes"))
 
 	s.AddTool(mcp.NewTool("update_nodes",
 		mcp.WithDescription(`Update properties of existing nodes. Each update: {nodeId, ...props}. Add parentId (and optional index) to move a node into another parent.
@@ -203,7 +228,7 @@ Types: FRAME, RECTANGLE, ELLIPSE, LINE, TEXT, COMPONENT, SVG (pass the markup in
 			mcp.Description("List of updates, e.g. [{\"nodeId\":\"1:2\",\"characters\":\"New title\",\"fills\":\"#111111\"}]"),
 			mcp.Items(map[string]interface{}{"type": "object"}),
 		),
-	), passParams(node, "update_nodes"))
+	), passParamsWithImages(node, "update_nodes"))
 
 	s.AddTool(mcp.NewTool("delete_nodes",
 		mcp.WithDescription("Delete nodes by ID. Can be undone in Figma with Cmd+Z."),
@@ -259,6 +284,41 @@ Types: FRAME, RECTANGLE, ELLIPSE, LINE, TEXT, COMPONENT, SVG (pass the markup in
 	), func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		raw, _ := req.Params.Arguments["nodeIds"].([]interface{})
 		resp, err := node.Send(ctx, "set_selection", toStringSlice(raw), nil)
+		return renderResponse(resp, err)
+	})
+
+	// ── Motion (beta) ────────────────────────────────────────────────────
+
+	s.AddTool(mcp.NewTool("animate_nodes",
+		mcp.WithDescription(`Animate nodes with Figma Motion (beta API, Design mode). Keyframes live on the timeline of the node's top-level frame; times are in seconds.
+- tracks: [{nodeId, property, keyframes: [{time, value, easing?}], baseValue?}] applies or replaces a manual keyframe track.
+  property: OPACITY, TRANSLATION_X, TRANSLATION_Y, TRANSLATION_XY, SCALE_X, SCALE_Y, SCALE_XY, ROTATION, WIDTH, HEIGHT, CORNER_RADIUS, STROKE_WEIGHT, PATH_TRIM_START, PATH_TRIM_END, ... or "fills[0]", "strokes[0]", "effects[0].RADIUS"; pass a raw KeyframeField as field instead for anything else.
+  value: number, boolean, "#RRGGBB[AA]", {x, y}, or a raw {type, value} KeyframeValue. TRANSLATION_* are offsets from the node's position; OPACITY is 0..1.
+  easing (on the keyframe it leaves): EASE_IN | EASE_OUT | EASE_IN_AND_OUT | LINEAR | EASE_IN_BACK | EASE_OUT_BACK | EASE_IN_AND_OUT_BACK | GENTLE | QUICK | BOUNCY | SLOW | HOLD, a cubic bezier [x1, y1, x2, y2], or a spring {bounce 0..1} / {mass, stiffness, damping}.
+  remove: true removes the track for that property instead.
+- styles: [{nodeId, style (name) or styleId, duration?, timelineOffset?, props?}] applies a Motion animation style (list them with get_animations); {nodeId, remove: appliedStyleId} removes one.
+- duration: optional timeline length in seconds; otherwise each touched timeline grows to fit its keyframes.
+One undo step.`),
+		mcp.WithArray("tracks",
+			mcp.Description(`Keyframe tracks, e.g. [{"nodeId":"1:2","property":"OPACITY","keyframes":[{"time":0,"value":0,"easing":"EASE_OUT"},{"time":0.6,"value":1}]}]`),
+			mcp.Items(map[string]interface{}{"type": "object"}),
+		),
+		mcp.WithArray("styles",
+			mcp.Description(`Animation styles to apply, e.g. [{"nodeId":"1:2","style":"Fade in","duration":0.4,"timelineOffset":0.2}]`),
+			mcp.Items(map[string]interface{}{"type": "object"}),
+		),
+		mcp.WithNumber("duration", mcp.Description("Optional timeline duration in seconds for every touched timeline")),
+	), passParams(node, "animate_nodes"))
+
+	s.AddTool(mcp.NewTool("get_animations",
+		mcp.WithDescription("Read Figma Motion data: the playhead position, the animation styles available in the file, and for each node its timelines, applied animation styles, manual keyframe tracks and resolved animations."),
+		mcp.WithArray("nodeIds",
+			mcp.Description("Optional node IDs to inspect, colon format. Omit to list only the available animation styles."),
+			mcp.Items(map[string]interface{}{"type": "string"}),
+		),
+	), func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		raw, _ := req.Params.Arguments["nodeIds"].([]interface{})
+		resp, err := node.Send(ctx, "get_animations", toStringSlice(raw), nil)
 		return renderResponse(resp, err)
 	})
 
@@ -340,7 +400,7 @@ func renderResponse(resp BridgeResponse, err error) (*mcp.CallToolResult, error)
 // nodePropsDoc describes the properties accepted by create_nodes and update_nodes.
 const nodePropsDoc = `Supported props (all optional):
 - name, x, y, width, height, rotation, opacity, visible, locked
-- fills, strokes: "#RRGGBB" / "#RRGGBBAA", {color, opacity}, {image: url or imageBase64: base64 PNG/JPG, scaleMode (FILL|FIT|CROP|TILE)}, {gradient: [{color, position}], angle (90 = top to bottom)}, or an array of those; [] clears. Image URLs must be on images.unsplash.com or images.pexels.com
+- fills, strokes: "#RRGGBB" / "#RRGGBBAA", {color, opacity}, {image: url, imageBase64: base64 PNG/JPG, or imagePath: absolute or ~/ path to a local .png/.jpg/.gif, scaleMode (FILL|FIT|CROP|TILE)}, {gradient: [{color, position}], angle (90 = top to bottom)}, or an array of those; [] clears. Image URLs must be on images.unsplash.com or images.pexels.com; prefer imagePath for local files
 - strokeWeight, strokeAlign (INSIDE|OUTSIDE|CENTER), dashPattern ([dash, gap] e.g. [6, 4]), cornerRadius, topLeftRadius, topRightRadius, bottomLeftRadius, bottomRightRadius, clipsContent
 - arcData (ELLIPSE): {startingAngle, endingAngle in degrees, 0 = 3 o'clock, clockwise; innerRadius 0..1} for rings/arcs
 - effects: [{type: DROP_SHADOW|INNER_SHADOW, color "#RRGGBBAA", x, y, radius, spread}] or [{type: LAYER_BLUR|BACKGROUND_BLUR, radius}]; [] clears
@@ -349,12 +409,24 @@ const nodePropsDoc = `Supported props (all optional):
 - flowStartName (top-level frame): marks it as a prototype flow start with that name; "" removes it
 - Auto layout: layoutMode (NONE|HORIZONTAL|VERTICAL), layoutWrap, itemSpacing, counterAxisSpacing, padding (number or {top,right,bottom,left}), primaryAxisAlignItems (MIN|CENTER|MAX|SPACE_BETWEEN), counterAxisAlignItems (MIN|CENTER|MAX|BASELINE), primaryAxisSizingMode / counterAxisSizingMode (FIXED|AUTO)
 - Child of auto layout: layoutSizingHorizontal / layoutSizingVertical (FIXED|HUG|FILL), layoutPositioning (AUTO|ABSOLUTE)
-- TEXT: fillRanges ([{start, end, fills}] colours part of the text), characters, fontSize, fontFamily, fontStyle (e.g. "Bold"), textDecoration (NONE|UNDERLINE|STRIKETHROUGH), textAlignHorizontal, textAlignVertical, textAutoResize, lineHeight (px or {unit,value}), letterSpacing
+- TEXT: fillRanges ([{start, end, fills}] colours part of the text), fontRanges ([{start, end, fontFamily?, fontStyle?, fontSize?, lineHeight?}] styles part of the text), characters, fontSize, fontFamily, fontStyle (e.g. "Bold"), textDecoration (NONE|UNDERLINE|STRIKETHROUGH), textAlignHorizontal, textAlignVertical, textAutoResize, lineHeight (px or {unit,value}), letterSpacing
 All changes can be undone in Figma with Cmd+Z.`
 
 // passParams creates a handler that forwards all tool arguments as params.
 func passParams(node *Node, command string) func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	return func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		resp, err := node.Send(ctx, command, nil, req.Params.Arguments)
+		return renderResponse(resp, err)
+	}
+}
+
+// passParamsWithImages is passParams for write tools whose paints may use
+// imagePath: local files are read and inlined as imageBase64 before sending.
+func passParamsWithImages(node *Node, command string) func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	return func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		if err := inlineImagePaths(req.Params.Arguments); err != nil {
+			return mcp.NewToolResultError(err.Error()), nil
+		}
 		resp, err := node.Send(ctx, command, nil, req.Params.Arguments)
 		return renderResponse(resp, err)
 	}
